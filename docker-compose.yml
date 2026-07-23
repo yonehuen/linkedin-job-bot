@@ -1,0 +1,17 @@
+services:
+  linkedin-bot:
+    build: .
+    container_name: linkedin-job-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=America/Argentina/Buenos_Aires
+      - DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
