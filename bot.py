@@ -10,13 +10,14 @@ import time
 import random
 import logging
 import signal
+import html
 import hashlib
+from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote_plus, urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs
 
 import requests
 from bs4 import BeautifulSoup
-import schedule
 
 # ---------------------------------------------------------------------------
 # Configuración de logging
@@ -35,6 +36,16 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_IDS = [cid.strip() for cid in os.environ.get("TELEGRAM_CHAT_ID", "").split(",") if cid.strip()]
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 SEEN_FILE = DATA_DIR / "seen_jobs.txt"
+# Jitter aleatorio por corrida (0 a JITTER_MAX_MINUTES minutos) y tope de
+# ofertas recordadas en seen_jobs.txt (poda automática).
+JITTER_MAX_MINUTES = int(os.environ.get("JITTER_MAX_MINUTES", "5"))
+MAX_SEEN_JOBS = int(os.environ.get("MAX_SEEN_JOBS", "2000"))
+# Completitud de búsqueda: páginas por keyword, rango temporal y modalidad.
+# F_WT_MODE: 1=remoto, 2=presencial, 3=híbrido (combinables con comas); vacío = sin filtro.
+SEARCH_PAGE_SIZE = 10
+MAX_PAGES_KEYWORD = int(os.environ.get("MAX_PAGES_KEYWORD", "3"))
+F_TPR_RANGE = os.environ.get("F_TPR_RANGE", "r86400")  # r86400=24h | r604800=7d
+F_WT_MODE = os.environ.get("F_WT_MODE", "").strip()
 
 if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_IDS:
     log.error("Faltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID en variables de entorno.")
@@ -48,15 +59,23 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 KEYWORDS = [
     "Linux SysAdmin",
     "Administrador Linux",
+    "Administrador de Sistemas",
     "Red Hat",
     "RHEL",
     "SUSE",
     "SLES",
     "Debian",
+    "DevOps",
     "DevOps Linux",
     "Site Reliability Engineer",
     "SRE",
     "Infrastructure Engineer",
+    "Unix",
+    "Unix Administrator",
+    "Cloud Engineer",
+    "Ingeniero Cloud",
+    "Network Engineer",
+    "Administrador de Redes",
 ]
 
 # ---------------------------------------------------------------------------
@@ -81,6 +100,7 @@ REQUIRE_KEYWORDS = [
     "debian",
     "ubuntu",
     "centos",
+    "unix",
     "ansible",
     "docker",
     "kubernetes",
@@ -99,8 +119,6 @@ REQUIRE_KEYWORDS = [
     "server",
     "site reliability",
     "platform engineer",
-    "sre",
-    "noC",
     "noc",
     "datacenter",
     "data center",
@@ -115,14 +133,15 @@ REQUIRE_KEYWORDS = [
     "openstack",
     "firewall",
     "dns",
-    "linux",
+    "administrador",
+    "administración",
+    "administrator",
 ]
 
 # ---------------------------------------------------------------------------
 # Filtros negativos (títulos que NO queremos aunque匹配 el positivo)
 # ---------------------------------------------------------------------------
 EXCLUDE_KEYWORDS = [
-    "windows",
     "soporte técnico",
     "help desk",
     "service desk",
@@ -183,7 +202,26 @@ EXCLUDE_KEYWORDS = [
     "vendedor",
     "vendedora",
     "representante de ventas",
+    # Puestos 100% database (DBA / base de datos)
+    "database",
+    "dba",
+    "sql",
+    "mysql",
+    "postgres",
+    "postgresql",
+    "oracle",
+    "mssql",
+    "sqlserver",
+    "mongodb",
+    "nosql",
+    "base de datos",
+    "bases de datos",
 ]
+
+# ---------------------------------------------------------------------------
+# Horarios de corrida diaria (hora Argentina) con jitter aleatorio
+# ---------------------------------------------------------------------------
+CRON_TIMES = ["09:00", "18:00"]
 
 # ---------------------------------------------------------------------------
 # Headers HTTP realistas
@@ -217,7 +255,25 @@ def save_seen_job(job_id: str) -> None:
         f.write(job_id + "\n")
 
 
-def generate_job_id(title: str, company: str, url: str) -> str:
+def prune_seen_file() -> None:
+    """Deduplica seen_jobs.txt y lo limita a las últimas MAX_SEEN_JOBS entradas."""
+    if not SEEN_FILE.exists():
+        return
+    lines = SEEN_FILE.read_text().splitlines()
+    unique = []
+    present = set()
+    for line in reversed(lines):
+        if line and line not in present:
+            unique.append(line)
+            present.add(line)
+    unique.reverse()
+    if len(unique) > MAX_SEEN_JOBS:
+        unique = unique[-MAX_SEEN_JOBS:]
+    content = "\n".join(unique)
+    SEEN_FILE.write_text(content + ("\n" if content else ""))
+
+
+def generate_job_id(title: str, company: str, location: str, url: str) -> str:
     """Genera un ID único. Prioriza el job ID real de LinkedIn si está en la URL."""
     # Intentar extraer el ID numérico del job desde la URL
     parsed = urlparse(url)
@@ -225,8 +281,9 @@ def generate_job_id(title: str, company: str, url: str) -> str:
     for part in reversed(parts):
         if part.isdigit():
             return f"li_{part}"
-    # Fallback: hash
-    raw = f"{title.strip().lower()}|{company.strip().lower()}"
+    # Fallback: hash de título + empresa + ubicación (la URL de tracking varía
+    # entre corridas y duplicaría la misma oferta).
+    raw = f"{title.strip().lower()}|{company.strip().lower()}|{location.strip().lower()}"
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
@@ -276,105 +333,147 @@ def telegram_send(text: str) -> bool:
 
 
 def format_job_message(title: str, company: str, location: str, url: str) -> str:
-    """Formatea el mensaje HTML para Telegram con emojis."""
+    """Formatea el mensaje HTML para Telegram con emojis (campos escapados)."""
+    safe_title = html.escape(title)
+    safe_company = html.escape(company)
+    safe_location = html.escape(location)
+    safe_url = html.escape(url, quote=True)
     return (
         f"\U0001F4BC <b>Nueva oferta Linux/Infra</b>\n\n"
-        f"\U0001F4E6 <b>Título:</b> {title}\n"
-        f"\U0001F3E2 <b>Empresa:</b> {company}\n"
-        f"\U0001F4CD <b>Ubicación:</b> {location}\n\n"
-        f"\U0001F517 <a href=\"{url}\">Ver y postularse en LinkedIn</a>"
+        f"\U0001F4E6 <b>Título:</b> {safe_title}\n"
+        f"\U0001F3E2 <b>Empresa:</b> {safe_company}\n"
+        f"\U0001F4CD <b>Ubicación:</b> {safe_location}\n\n"
+        f"\U0001F517 <a href=\"{safe_url}\">Ver y postularse en LinkedIn</a>"
     )
 
 
 def fetch_jobs_for_keyword(keyword: str, seen: set) -> list:
     """
-    Consulta la API pública de LinkedIn Guest para una keyword específica.
+    Consulta la API pública de LinkedIn Guest para una keyword específica,
+    paginando hasta MAX_PAGES_KEYWORD páginas (~10 ofertas por página).
     Retorna una lista de diccionarios con la info de cada oferta nueva.
     """
-    encoded_kw = quote_plus(keyword)
     base_url = (
         "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
     )
     params = {
-        "keywords": encoded_kw,
+        "keywords": keyword,
         "location": "Argentina",
-        "f_TPR": "r86400",   # Últimas 24 horas
+        "f_TPR": F_TPR_RANGE,  # r86400 = últimas 24 horas
         "start": 0,
     }
+    if F_WT_MODE:
+        params["f_WT"] = F_WT_MODE
 
     new_jobs = []
+    local_seen = set()
+    page = 0
+    pages_fetched = 0
+    total_cards = 0
 
-    try:
-        resp = requests.get(base_url, headers=HEADERS, params=params, timeout=20)
-    except requests.RequestException as e:
-        log.error("Error de red para keyword '%s': %s", keyword, e)
-        return new_jobs
+    while page < MAX_PAGES_KEYWORD:
+        pages_fetched += 1
+        params["start"] = page * SEARCH_PAGE_SIZE
 
-    # Manejo de rate-limit y baneos
-    if resp.status_code == 429:
-        wait = random.randint(120, 300)
-        log.warning("HTTP 429 (Too Many Requests). Pausando %d segundos...", wait)
-        time.sleep(wait)
-        return new_jobs
-    if resp.status_code == 403:
-        wait = random.randint(300, 600)
-        log.warning("HTTP 403 (Forbidden). Pausando %d segundos...", wait)
-        time.sleep(wait)
-        return new_jobs
-    if resp.status_code != 200:
-        log.warning(
-            "HTTP %s para keyword '%s'. Saltando.", resp.status_code, keyword
-        )
-        return new_jobs
-
-    soup = BeautifulSoup(resp.text, "lxml")
-    cards = soup.find_all("li")
-
-    if not cards:
-        log.info("Sin resultados para keyword '%s'.", keyword)
-        return new_jobs
-
-    log.info("Keyword '%s': %d candidatos encontrados.", keyword, len(cards))
-
-    for card in cards:
         try:
-            title_tag = card.select_one(".base-search-card__title")
-            company_tag = card.select_one(".base-search-card__subtitle")
-            location_tag = card.select_one(".job-search-card__location")
-            link_tag = card.select_one("a.base-card__full-link")
-
-            if not title_tag or not link_tag:
-                continue
-
-            title = title_tag.get_text(strip=True)
-            company = company_tag.get_text(strip=True) if company_tag else "N/D"
-            location = location_tag.get_text(strip=True) if location_tag else "N/D"
-            url = clean_linkedin_url(link_tag.get("href", ""))
-
-            job_id = generate_job_id(title, company, url)
-
-            # Filtro negativo
-            if is_excluded(title):
-                log.debug("Descartado (filtro): %s", title)
-                continue
-
-            # Anti-duplicados
-            if job_id in seen:
-                log.debug("Ya visto: %s", title)
-                continue
-
-            new_jobs.append(
-                {
-                    "id": job_id,
-                    "title": title,
-                    "company": company,
-                    "location": location,
-                    "url": url,
-                }
+            resp = requests.get(
+                base_url, headers=HEADERS, params=params, timeout=20
             )
-        except Exception as e:
-            log.debug("Error parseando card: %s", e)
-            continue
+        except requests.RequestException as e:
+            log.error(
+                "Error de red para keyword '%s' (página %d): %s",
+                keyword, page + 1, e,
+            )
+            break
+
+        # Manejo de rate-limit y baneos
+        if resp.status_code == 429:
+            wait = random.randint(120, 300)
+            log.warning(
+                "HTTP 429 (Too Many Requests). Pausando %d segundos...", wait
+            )
+            time.sleep(wait)
+            break
+        if resp.status_code == 403:
+            wait = random.randint(300, 600)
+            log.warning(
+                "HTTP 403 (Forbidden). Pausando %d segundos...", wait
+            )
+            time.sleep(wait)
+            break
+        if resp.status_code != 200:
+            log.warning(
+                "HTTP %s para keyword '%s' (página %d). Saltando.",
+                resp.status_code, keyword, page + 1,
+            )
+            break
+
+        soup = BeautifulSoup(resp.text, "lxml")
+        cards = soup.find_all("li")
+
+        if not cards:
+            log.info(
+                "Sin resultados para keyword '%s' (página %d).",
+                keyword, page + 1,
+            )
+            break
+
+        total_cards += len(cards)
+
+        for card in cards:
+            try:
+                title_tag = card.select_one(".base-search-card__title")
+                company_tag = card.select_one(".base-search-card__subtitle")
+                location_tag = card.select_one(".job-search-card__location")
+                link_tag = card.select_one("a.base-card__full-link")
+
+                if not title_tag or not link_tag:
+                    continue
+
+                title = title_tag.get_text(strip=True)
+                company = company_tag.get_text(strip=True) if company_tag else "N/D"
+                location = location_tag.get_text(strip=True) if location_tag else "N/D"
+                url = clean_linkedin_url(link_tag.get("href", ""))
+
+                job_id = generate_job_id(title, company, location, url)
+
+                # Filtro negativo
+                if is_excluded(title):
+                    log.debug("Descartado (filtro): %s", title)
+                    continue
+
+                # Anti-duplicados (globales o de esta keyword, ante páginas solapadas)
+                if job_id in seen or job_id in local_seen:
+                    log.debug("Ya visto: %s", title)
+                    continue
+
+                new_jobs.append(
+                    {
+                        "id": job_id,
+                        "title": title,
+                        "company": company,
+                        "location": location,
+                        "url": url,
+                    }
+                )
+                local_seen.add(job_id)
+            except Exception as e:
+                log.debug("Error parseando card: %s", e)
+                continue
+
+        # Si la página no vino completa, no hay más resultados que pedir
+        if len(cards) < SEARCH_PAGE_SIZE:
+            break
+
+        page += 1
+        # Pausa corta entre páginas de la misma keyword
+        time.sleep(random.uniform(2, 5))
+
+    if pages_fetched:
+        log.info(
+            "Keyword '%s': %d candidatos en %d página(s), %d nuevos.",
+            keyword, total_cards, pages_fetched, len(new_jobs),
+        )
 
     return new_jobs
 
@@ -427,49 +526,61 @@ def run_search_cycle() -> None:
         "Ciclo finalizado. Total notificaciones enviadas: %d", total_notified
     )
 
+    # Podar el archivo de vistos (dedupe + límite de tamaño)
+    prune_seen_file()
+
 
 # ---------------------------------------------------------------------------
 # Scheduler con jitter
 # ---------------------------------------------------------------------------
 
-def schedule_with_jitter() -> None:
-    """
-    Ejecuta run_search_cycle a las 09:00 y 18:00 (hora Argentina)
-    con un jitter aleatorio de 0 a 5 minutos.
-    """
-    now_seconds = time.time()
-    hour = int(time.strftime("%H"))
+def build_daily_runs(run_date) -> list:
+    """Genera los horarios de corrida del día con jitter aleatorio por corrida."""
+    runs = []
+    for base in CRON_TIMES:
+        hour, minute = map(int, base.split(":"))
+        jitter = random.randint(0, JITTER_MAX_MINUTES * 60)
+        base_dt = datetime.combine(
+            run_date, datetime.min.time()
+        ).replace(hour=hour, minute=minute, second=0, microsecond=0)
+        target = base_dt + timedelta(seconds=jitter)
+        runs.append((target, jitter))
+    return sorted(runs, key=lambda run: run[0])
 
-    # Calcular cuándo corre (próxima ejecución programada)
-    target_hour = 9 if hour < 9 else 18 if hour < 18 else 9
-    if hour >= 18:
-        target_hour = 9  # mañana
 
-    jitter = random.randint(0, 300)  # 0-5 minutos en segundos
-    log.info(
-        "Próxima ejecución programada a las %02d:00 con jitter de %d seg (~%d min).",
-        target_hour,
-        jitter,
-        jitter // 60,
-    )
-    return target_hour, jitter
+def next_run_times(now: datetime) -> list:
+    """Próximas corridas futuras: las que falten de hoy o las de mañana."""
+    today_runs = build_daily_runs(now.date())
+    future = [(t, j) for t, j in today_runs if t > now]
+    if future:
+        return future
+    return build_daily_runs((now + timedelta(days=1)).date())
 
 
 def start_scheduler() -> None:
-    """Configura el scheduler con schedule y jitter."""
+    """
+    Ejecuta inmediatamente al arrancar y luego a las 09:00 y 18:00 (hora
+    Argentina) con un jitter aleatorio de 0 a JITTER_MAX_MINUTES minutos.
+    """
     log.info("Iniciando scheduler...")
-
-    # Programar a las 09:00 y 18:00
-    schedule.every().day.at("09:00").do(run_search_cycle)
-    schedule.every().day.at("18:00").do(run_search_cycle)
 
     # Ejecutar inmediatamente al inicio
     log.info("Ejecución inicial inmediata...")
     run_search_cycle()
 
     while True:
-        schedule.run_pending()
-        time.sleep(30)
+        now = datetime.now()
+        target, jitter = next_run_times(now)[0]
+        wait_seconds = int((target - now).total_seconds())
+        log.info(
+            "Próxima corrida programada: %s (en %d s, jitter +%d s).",
+            target.strftime("%Y-%m-%d %H:%M:%S"),
+            wait_seconds,
+            jitter,
+        )
+        while datetime.now() < target:
+            time.sleep(30)
+        run_search_cycle()
 
 
 # ---------------------------------------------------------------------------

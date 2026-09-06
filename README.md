@@ -38,6 +38,16 @@ TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
 TELEGRAM_CHAT_ID=123456789
 ```
 
+Opcional:
+
+```env
+JITTER_MAX_MINUTES=5   # Jitter aleatorio por corrida (0-5 min por defecto)
+MAX_SEEN_JOBS=2000     # Tope de ofertas recordadas para evitar duplicados
+MAX_PAGES_KEYWORD=3    # Paginas por keyword (~10 ofertas por pagina)
+F_TPR_RANGE=r86400     # rango temporal: r86400=24h | r604800=7 dias
+F_WT_MODE=             # modalidad: 1=remoto | 2=presencial | 3=híbrido (combinab. con coma). Vacio = todo
+```
+
 ### 4. Desplegar
 
 ```bash
@@ -50,15 +60,15 @@ Verificar que esté corriendo:
 docker compose logs -f
 ```
 
-El bot ejecuta una búsqueda inmediata al iniciar y luego a las **09:00** y **18:00** (hora Argentina) con jitter aleatorio.
+El bot ejecuta una búsqueda inmediata al iniciar y luego a las **09:00** y **18:00** (hora Argentina) con un jitter aleatorio de 0 a `JITTER_MAX_MINUTES` minutos (5 por defecto).
 
 ## Personalizar keywords
 
 Para cambiar los términos de búsqueda, editar `bot.py`:
 
-- `KEYWORDS` (línea 48): términos que se buscan en LinkedIn
-- `REQUIRE_KEYWORDS` (línea 66): el título DEBE contener al menos uno
-- `EXCLUDE_KEYWORDS` (línea 124): títulos que se descartan siempre
+- `KEYWORDS`: términos que se buscan en LinkedIn
+- `REQUIRE_KEYWORDS`: el título DEBE contener al menos uno
+- `EXCLUDE_KEYWORDS`: títulos que se descartan siempre
 
 ## Comandos útiles
 
@@ -92,6 +102,7 @@ linkedin-job-bot/
 
 ## Notas
 
-- El archivo `data/seen_jobs.txt` persiste las ofertas ya notificadas para evitar duplicados entre reinicios.
+- El archivo `data/seen_jobs.txt` persiste las ofertas ya notificadas para evitar duplicados entre reinicios. Se poda automáticamente a las últimas `MAX_SEEN_JOBS` entradas (2000 por defecto).
+- Los títulos/empresas/ubicaciones se escapan como HTML antes de enviarlos a Telegram (ofertas con `&`, `<`, `>` no se pierden ni rompen el mensaje).
 - El bot hace scraping de la API pública de LinkedIn (guest). Si recibe HTTP 429/403, espera automáticamente antes de reintentar.
 - Los logs se guardan con rotación (10MB x 3 archivos).
